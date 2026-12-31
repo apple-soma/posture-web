@@ -1,0 +1,114 @@
+# レビュー：AIの実装PR（ブランチ ai/impl-*）が作られたとき、pushされたとき、
+# 設計書の更新で ai:re-review が付いたとき（design-sync.yml、ADR 011）に、Claudeが設計書PRで変わった仕様と照らしてレビューする
+#
+# 必要な設定（docs/pipeline-setup.md 参照）
+#   Secrets: CLAUDE_CODE_OAUTH_TOKEN
+#   実装PRは PAT_TOKEN で作られている必要がある（GITHUB_TOKENで作ったPRではこのworkflowが起動しない）
+name: ai-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write  # Claudeのサブスク認証（OAuth）に必要
+
+concurrency:
+  group: ai-review-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: >-
+      startsWith(github.head_ref, 'ai/impl-') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'ai:re-review')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_REF: ${{ github.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: ブランチ名からIssue番号を取り出し、設計書PRと、mainの設計書を用意する
+        id: issue
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          N="${HEAD_REF#ai/impl-}"
+          if ! [[ "$N" =~ ^[0-9]+$ ]]; then
+            echo "::error::ブランチ名 ${HEAD_REF} からIssue番号を取り出せません"
+            exit 1
+          fi
+          bash .github/scripts/collect-design-context.sh "$N" .ai-context/design
+          # 設計書の全文は、PR側ではなく承認済みのmainの版を使う（ADR 010）。
+          # 作業フォルダの docs/designs/ もmainの版に置き換え、どちらを読んでも同じにする（このジョブはpushしない）
+          git fetch --quiet --depth=1 origin "$BASE_REF"
+          rm -rf docs/designs
+          git checkout FETCH_HEAD -- docs/designs
+          echo "number=$N" >> "$GITHUB_OUTPUT"
+
+      - name: スキルを各エージェントの読み込み場所に配置
+        run: |
+          mkdir -p .claude .agents
+          ln -sfn ../skills .claude/skills
+          ln -sfn ../skills .agents/skills
+
+      - name: PRの差分をファイルに保存
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p .ai-context
+          gh pr diff "$PR_NUMBER" > .ai-context/pr.diff
+
+      - name: Claudeでレビュー
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: '--allowedTools "Read,Write,Glob,Grep"'
+          prompt: |
+            skills/review/SKILL.md の手順に従い、PR #${{ github.event.pull_request.number }} をレビューしてください。
+            - 今回の変更の説明（承認済みの設計書PRの説明文）：.ai-context/design/change.md
+            - 設計書がどう変わったか：.ai-context/design/design.diff
+            - 今の仕様の全文：docs/designs/（mainの承認済みの版。.ai-context/design/files.txt が今回変わった設計書）
+            - 実装PRの差分：.ai-context/pr.diff
+            ${{ github.event.action == 'labeled' && '設計書が更新されたための再レビューです。実装は古い設計書をもとに作られています。今の設計書の仕様と差分の食い違いを、漏れなく指摘してください。' || '' }}
+            レビュー結果は、SKILL.md の「出力の形式」どおりに .ai-context/review.md に書いてください。
+            判定は ok / needs-fix / needs-human のどれか1語だけを .ai-context/verdict.txt に書いてください。
+            PRへの投稿は後続のステップで行うので、ファイルの作成だけを行ってください。
+
+      - name: ラベルがなければ作る
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create "ai:ok"          --color 2EA043 --description "AIレビュー：マージ可" --force
+          gh label create "ai:needs-fix"   --color D29922 --description "AIレビュー：要修正（直すなら ai:fix を付ける）" --force
+          gh label create "ai:needs-human" --color CF222E --description "AIでは解決できない。人の判断が必要" --force
+          gh label create "ai:fix"         --color 1F6FEB --description "人が付ける：AIにレビュー指摘を修正させる" --force
+
+      - name: レビュー結果をPRに投稿し、判定のラベルを付ける
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test -s .ai-context/review.md
+          gh pr comment "$PR_NUMBER" --body-file .ai-context/review.md
+
+          VERDICT="$(tr -d '[:space:]' < .ai-context/verdict.txt 2>/dev/null || true)"
+          case "$VERDICT" in
+            ok|needs-fix|needs-human) ;;
+            *) echo "::warning::判定を読み取れませんでした（${VERDICT:-空}）。needs-human として扱います"
+               VERDICT="needs-human" ;;
+          esac
+
+          # 前回の判定ラベルを外してから、今回の判定を付ける
+          for L in ai:ok ai:needs-fix ai:needs-human ai:review-done ai:re-review; do
+            gh pr edit "$PR_NUMBER" --remove-label "$L" 2>/dev/null || true
+          done
+          gh pr edit "$PR_NUMBER" --add-label "ai:${VERDICT}"
+

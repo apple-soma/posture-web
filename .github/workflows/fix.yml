@@ -1,0 +1,189 @@
+# 修正：実装PR（ブランチ ai/impl-*）に人が ai:fix ラベルを付けたら、
+# Claudeがレビューの指摘と人のコメントをもとに修正し、同じPRにpushする。
+# push後は review.yml が自動でもう一度レビューする（docs/decisions/008-review-verdict-and-fix-loop.md）。
+#
+# 必要な設定（docs/pipeline-setup.md 参照）
+#   Secrets:   CLAUDE_CODE_OAUTH_TOKEN, PAT_TOKEN
+#   Variables: TEST_COMMAND（任意）
+#   pushは PAT_TOKEN で行う。GITHUB_TOKEN でpushすると再レビューが起動しないため（ADR 005）
+name: ai-fix
+
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write  # Claudeのサブスク認証（OAuth）に必要
+
+concurrency:
+  group: ai-fix-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+env:
+  MAX_FIX: 3  # 修正の回数の上限。超えたら人に戻す
+
+jobs:
+  fix:
+    if: >-
+      github.event.label.name == 'ai:fix' &&
+      startsWith(github.head_ref, 'ai/impl-') &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      HEAD_REF: ${{ github.head_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.head_ref }}
+          token: ${{ secrets.PAT_TOKEN }}
+          fetch-depth: 0
+
+      - name: Issue番号と修正の回数を確認
+        id: info
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          N="${HEAD_REF#ai/impl-}"
+          if ! [[ "$N" =~ ^[0-9]+$ ]]; then
+            echo "::error::ブランチ名 ${HEAD_REF} からIssue番号を取り出せません"
+            exit 1
+          fi
+          COUNT="$(git log --format=%s "origin/${BASE_REF}..HEAD" | grep -c '^修正：' || true)"
+          echo "number=$N" >> "$GITHUB_OUTPUT"
+          echo "count=$COUNT" >> "$GITHUB_OUTPUT"
+          echo "これまでの修正回数：${COUNT}（上限 ${MAX_FIX}）"
+
+      - name: 上限を超えていたら人に戻して止める
+        if: steps.info.outputs.count >= env.MAX_FIX
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label "ai:fix" --add-label "ai:needs-human"
+          gh pr comment "$PR_NUMBER" --body "AIによる修正が上限（${MAX_FIX}回）に達したため止めました。人が確認してください。"
+          exit 1
+
+      - name: スキル・PRのコメント・差分を用意
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p .claude .agents .ai-context
+          ln -sfn ../skills .claude/skills
+          ln -sfn ../skills .agents/skills
+          gh pr view "$PR_NUMBER" --json comments,reviews > .ai-context/pr-comments.json
+          gh api "repos/${GH_REPO}/pulls/${PR_NUMBER}/comments" > .ai-context/pr-inline-comments.json
+          gh pr diff "$PR_NUMBER" > .ai-context/pr.diff
+
+      - name: 設計書PRと、mainの設計書を用意する（PR側の設計書は使わない）
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          ISSUE_NUMBER: ${{ steps.info.outputs.number }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          bash .github/scripts/collect-design-context.sh "$ISSUE_NUMBER" .ai-context/design
+          # このジョブはpushするので、作業フォルダの docs/designs/ は変えず、mainの版を別の場所に取り出す
+          mkdir -p .ai-context/designs-main
+          git archive "origin/${BASE_REF}" docs/designs | tar -x -C .ai-context/designs-main
+
+      - name: テスト実行用のスクリプトを用意
+        env:
+          TEST_COMMAND: ${{ vars.TEST_COMMAND }}
+        run: |
+          {
+            echo '#!/usr/bin/env bash'
+            if [ -n "$TEST_COMMAND" ]; then
+              printf '%s\n' "$TEST_COMMAND"
+            else
+              echo 'echo "テストコマンド（リポジトリ変数 TEST_COMMAND）が未設定です"'
+            fi
+          } > /tmp/ai-run-tests.sh
+          chmod 555 /tmp/ai-run-tests.sh
+
+      - name: Claudeで修正
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: '--allowedTools "Read,Write,Edit,MultiEdit,Glob,Grep,Bash(bash /tmp/ai-run-tests.sh)"'
+          prompt: |
+            AGENTS.md と skills/fix/SKILL.md に従い、PR #${{ github.event.pull_request.number }} を修正してください。
+            - 今回の変更の説明（承認済みの設計書PRの説明文）：.ai-context/design/change.md
+            - 設計書がどう変わったか：.ai-context/design/design.diff
+            - 今の仕様の全文：.ai-context/designs-main/docs/designs/（mainの版。作業フォルダの docs/designs/ は使わない）
+            - PRのコメント（AIのレビューと人のコメント）：.ai-context/pr-comments.json、.ai-context/pr-inline-comments.json
+            - PRの差分：.ai-context/pr.diff
+            - テストの実行方法：bash /tmp/ai-run-tests.sh
+            gitの操作は後続のステップで行うので、ファイルの変更だけを行ってください。
+            最後に、SKILL.md の「まとめに書くこと」を .ai-context/fix-summary.md に書いてください。
+
+      - name: テスト（最終確認）
+        if: vars.TEST_COMMAND != ''
+        env:
+          TEST_COMMAND: ${{ vars.TEST_COMMAND }}
+        run: bash -c "$TEST_COMMAND"
+
+      # 実装・修正で、人が管理するファイル（設計書・方式・AIへのルール・workflow）を変えさせない。
+      # 変えると、レビューの基準やAIへの指示そのものが変わってしまうため、pushする前に止める（ADR 010・012）
+      - name: 人が管理するファイルが変更されていないか確認
+        run: |
+          PROTECTED=(docs/ AGENTS.md CLAUDE.md PROGRESS.md skills/ templates/ .github/)
+          CHANGED="$(git status --porcelain --untracked-files=all -- "${PROTECTED[@]}")"
+          if [ -n "$CHANGED" ]; then
+            echo "::error::AIが人の管理するファイル（${PROTECTED[*]}）を変更しました。直す場合は、人がPRで行ってください。"
+            echo "$CHANGED"
+            exit 1
+          fi
+
+      - name: 修正をコミットしてpush
+        id: push
+        env:
+          COUNT: ${{ steps.info.outputs.count }}
+          ISSUE_NUMBER: ${{ steps.info.outputs.number }}
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "修正：#${ISSUE_NUMBER} レビュー指摘への対応（$((COUNT + 1))回目）"
+          git show --stat --oneline HEAD
+          # Claudeのアクションがgitの認証を読み取り専用のトークンに差し替えるため、PAT_TOKEN を明示してpushする。
+          # extraheader を空にして、残っている認証ヘッダーを使わせない。
+          git -c http.https://github.com/.extraheader= \
+              push "https://x-access-token:${PAT_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:${HEAD_REF}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: 結果をPRに書き、ラベルを更新
+        if: always() && steps.info.outputs.count < env.MAX_FIX
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANGED: ${{ steps.push.outputs.changed }}
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label "ai:fix" || true
+          {
+            if [ "$CHANGED" = "true" ]; then
+              echo "## AIによる修正"
+              echo
+              echo "修正をpushしました。もう一度AIレビューが走ります。"
+            else
+              echo "## AIによる修正：変更なし"
+              echo
+              echo "修正が発生しなかったか、途中で失敗しました。人が確認してください。"
+            fi
+            echo
+            if [ -s .ai-context/fix-summary.md ]; then cat .ai-context/fix-summary.md; fi
+          } > .ai-context/fix-comment.md
+          gh pr comment "$PR_NUMBER" --body-file .ai-context/fix-comment.md
+          if [ "$CHANGED" != "true" ]; then
+            gh pr edit "$PR_NUMBER" --remove-label "ai:needs-fix" --add-label "ai:needs-human" || true
+          fi

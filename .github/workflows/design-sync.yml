@@ -1,0 +1,99 @@
+# 設計書の更新：mainの設計書（docs/designs/*.md）が変わったら、次の工程を始める
+# （docs/decisions/011-rereview-on-design-change.md・015-feature-based-design-docs.md）
+#
+# 1. 開いている実装PR（ai/impl-<M>）のうち、その設計書PR（ai/design-<M>）が今回変わった設計書を扱っているもの
+#    → 変わった設計書でもう一度レビューする（ai:re-review を付ける）。直すかどうかは人が ai:fix で決める
+# 2. 今回の変更が設計書PR（ai/design-<N>）のマージなら
+#      実装PRがまだない                      → 実装を始める（Issue #N に ai:implement を付ける。付いていれば付け直す）
+#      実装PRがマージ済み・Issueが閉じている → 何もしない（変更は新しいIssueで扱う）
+# 3. 設計書PRを通さずに人が設計書だけを直したときは、実装は始めない（1の再レビューだけ行う）
+#
+# 必要な設定（docs/pipeline-setup.md 参照）
+#   Secrets: PAT_TOKEN
+#   ラベルは PAT_TOKEN で付ける。GITHUB_TOKEN で付けたラベルでは後続のworkflowが起動しないため（ADR 005）
+name: ai-design-sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'docs/designs/**.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ai-design-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 変わった設計書と、関係する実装PRを見て、次の工程を始める
+        env:
+          GH_TOKEN: ${{ secrets.PAT_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          # 変わった設計書の一覧（初回pushなど before が使えないときは、このコミットの変更だけを見る）
+          if [ -n "$BEFORE" ] && ! [[ "$BEFORE" =~ ^0+$ ]] && git cat-file -e "$BEFORE" 2>/dev/null; then
+            CHANGED="$(git diff --name-only "$BEFORE" "$AFTER" -- 'docs/designs/*.md')"
+          else
+            CHANGED="$(git diff-tree --no-commit-id --name-only -r "$AFTER" -- 'docs/designs/*.md')"
+          fi
+          echo "変わった設計書："; echo "$CHANGED"
+          [ -n "$CHANGED" ] || exit 0
+
+          # 今回の変更が、どの設計書PRのマージによるものか（人が直接pushした場合などは空）
+          SRC_REF="$(gh api "repos/${GH_REPO}/commits/${AFTER}/pulls" --jq '[.[] | select(.merged_at != null)][0].head.ref // empty' 2>/dev/null || true)"
+          SRC=""
+          if [[ "$SRC_REF" =~ ^ai/design-([0-9]+)$ ]]; then SRC="${BASH_REMATCH[1]}"; fi
+          if [ -n "$SRC" ]; then echo "設計書PRのマージ：Issue #${SRC}"; else echo "設計書PRのマージ：なし"; fi
+
+          gh label create "ai:re-review" --color 8250DF \
+            --description "設計書の更新により、AIがもう一度レビューする（自動で付く）" --force >/dev/null
+
+          # 1. 開いている実装PRのうち、今回変わった設計書に関係するものを再レビュー
+          REVIEWED=""
+          while IFS=$'\t' read -r PR REF; do
+            [ -n "$PR" ] || continue
+            M="${REF#ai/impl-}"
+            [[ "$M" =~ ^[0-9]+$ ]] || continue
+            MINE="$(gh pr list --head "ai/design-${M}" --state merged --json number --jq '.[].number' \
+                    | while read -r D; do gh pr view "$D" --json files --jq '.files[].path'; done | sort -u)"
+            HIT="$(comm -12 <(printf '%s\n' "$CHANGED" | sort -u) <(printf '%s\n' "$MINE"))"
+            if [ -n "$HIT" ] || [ "$M" = "$SRC" ]; then
+              echo "実装PR #${PR}（Issue #${M}）：関係する設計書が変わったので、再レビューします"
+              FILES_MD="$(printf '%s\n' "${HIT:-$CHANGED}" | sed 's/^/- `/; s/$/`/')"
+              gh pr comment "$PR" --body "$(printf '設計書が更新されました（%s）。\n\n%s\n\n変わった設計書でもう一度AIがレビューします。直すかどうかは、レビューの結果を見て `ai:fix` で決めてください。' "${AFTER:0:7}" "$FILES_MD")"
+              for L in ai:ok ai:needs-fix ai:needs-human ai:re-review; do
+                gh pr edit "$PR" --remove-label "$L" >/dev/null 2>&1 || true
+              done
+              gh pr edit "$PR" --add-label "ai:re-review"
+              REVIEWED="$REVIEWED $M"
+            fi
+          done < <(gh pr list --state open --json number,headRefName \
+                     --jq '.[] | select(.headRefName | startswith("ai/impl-")) | [.number, .headRefName] | @tsv')
+
+          # 2. 設計書PRのマージなら、まだ実装が始まっていなければ始める
+          [ -n "$SRC" ] || { echo "設計書PRを通さない変更のため、実装は始めません"; exit 0; }
+          if [[ " $REVIEWED " == *" $SRC "* ]]; then
+            echo "Issue #${SRC}：実装PRが開いているため、再レビューだけ行いました"
+            exit 0
+          fi
+          ISSUE_STATE="$(gh issue view "$SRC" --json state --jq .state 2>/dev/null || echo MISSING)"
+          MERGED_PR="$(gh pr list --head "ai/impl-${SRC}" --state merged --json number --jq '.[0].number // empty')"
+          if [ -n "$MERGED_PR" ] || [ "$ISSUE_STATE" != "OPEN" ]; then
+            echo "Issue #${SRC}：実装済みまたはIssueが閉じているため、何もしません（変更は新しいIssueで扱う）"
+            exit 0
+          fi
+          echo "Issue #${SRC}：実装PRがまだないので、実装を始めます"
+          gh issue edit "$SRC" --remove-label "ai:implement" >/dev/null 2>&1 || true
+          gh issue edit "$SRC" --add-label "ai:implement"

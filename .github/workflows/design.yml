@@ -1,0 +1,111 @@
+# 設計：Issueに ai:design ラベルが付いたら、Claudeが関係する機能の設計書（今の仕様）を更新し、設計書PRを作る
+# （docs/decisions/015-feature-based-design-docs.md）
+#
+# - 設計書は docs/designs/<機能名>.md。既存の設計書を直すか、新しく作る。1つのIssueで複数変えてもよい
+# - 今回の変更の説明は、設計書PRの説明文に書く（templates/design-change.md）
+# - 設計のやり直し（ai:design の付け直し）では、開いている設計書PRへのコメントも読んで作り直す
+#
+# 必要な設定（docs/pipeline-setup.md 参照）
+#   Secrets: CLAUDE_CODE_OAUTH_TOKEN, PAT_TOKEN
+name: ai-design
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+  id-token: write  # Claudeのサブスク認証（OAuth）に必要
+
+concurrency:
+  group: ai-design-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  design:
+    if: github.event.label.name == 'ai:design'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: スキルを各エージェントの読み込み場所に配置
+        run: |
+          mkdir -p .claude .agents
+          ln -sfn ../skills .claude/skills
+          ln -sfn ../skills .agents/skills
+
+      - name: Issueの内容と、やり直しのときは設計書PRへのコメントを保存
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mkdir -p .ai-context
+          gh issue view "$ISSUE_NUMBER" --json number,title,body,comments > .ai-context/issue.json
+          PR="$(gh pr list --head "ai/design-${ISSUE_NUMBER}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$PR" ]; then
+            gh pr view "$PR" --json body,comments,reviews > .ai-context/design-pr-feedback.json
+            echo "設計のやり直し：設計書PR #${PR} のコメントを読みます"
+          else
+            echo '{}' > .ai-context/design-pr-feedback.json
+          fi
+
+      - name: Claudeで設計書を更新
+        uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          claude_args: '--allowedTools "Read,Write,Edit,Glob,Grep"'
+          prompt: |
+            skills/design-doc/SKILL.md の手順に従い、Issue #${{ github.event.issue.number }} のための設計を行ってください。
+            - Issueの内容：.ai-context/issue.json
+            - やり直しのときの、設計書PRへのコメント：.ai-context/design-pr-feedback.json（空なら初回）
+            - 設計書：docs/designs/<機能名>.md（既存の設計書を直すか、新しく作る。雛形：templates/design-doc.md）
+            - 今回の変更の説明：.ai-context/design-change.md（雛形：templates/design-change.md）
+            変更してよいのは docs/designs/ の設計書だけです。
+            PRの作成とgitの操作は後続のステップで行うので、ファイルの作成と変更だけを行ってください。
+
+      - name: 設計書だけが変わったことを確認
+        run: |
+          ALL="$(git status --porcelain --untracked-files=all)"
+          if [ -z "$(git status --porcelain --untracked-files=all -- docs/designs/)" ]; then
+            echo "::error::docs/designs/ の設計書が1つも変わっていません"
+            exit 1
+          fi
+          OTHER="$(printf '%s\n' "$ALL" | grep -v ' docs/designs/' || true)"
+          if [ -n "$OTHER" ]; then
+            echo "::error::設計の工程では docs/designs/ 以外を変更できません"
+            echo "$OTHER"
+            exit 1
+          fi
+          if [ ! -s .ai-context/design-change.md ]; then
+            echo "::error::今回の変更の説明（.ai-context/design-change.md）がありません"
+            exit 1
+          fi
+          git status --short -- docs/designs/
+
+      - name: 設計書PRの説明文を作成
+        run: |
+          {
+            echo "Refs #${ISSUE_NUMBER}"
+            echo
+            cat .ai-context/design-change.md
+            echo
+            echo "---"
+            echo "- 承認する場合：このPRをマージしてください。実装PRがまだなければ実装が始まり、実装PRが開いていれば変わった設計書でもう一度レビューされます。"
+            echo "- 差し戻す場合：PRにコメントを書き、Issue #${ISSUE_NUMBER} の \`ai:design\` ラベルを外して付け直してください。コメントを読んで作り直します。"
+          } > .ai-context/pr-body.md
+
+      - name: 設計書PRを作成
+        uses: peter-evans/create-pull-request@v7
+        with:
+          token: ${{ secrets.PAT_TOKEN }}
+          branch: ai/design-${{ github.event.issue.number }}
+          add-paths: docs/designs/
+          commit-message: "設計：#${{ github.event.issue.number }} ${{ github.event.issue.title }}"
+          title: "設計：${{ github.event.issue.title }}"
+          body-path: .ai-context/pr-body.md
