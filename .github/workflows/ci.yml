@@ -1,0 +1,135 @@
+# CI：AIを使わずにテストを実行する。PRと、mainへのpushで動く（docs/decisions/010-ci-and-design-guard.md）
+#
+# - AIのworkflowが作ったPR・pushでも動く。PR作成と修正のpushは PAT_TOKEN で行っているため（ADR 005）
+# - 実装PR（ブランチ ai/impl-*）で、人が管理するファイル（docs/・AGENTS.md・CLAUDE.md・PROGRESS.md・skills/・templates/・.github/）が
+#   変更されていたら失敗する（ADR 010・012）
+# - PRで追加・変更された設計書（docs/designs/*.md）と、設計書PRの説明文の形式をチェックする（ADR 014・015）
+#
+# 必要な設定（docs/pipeline-setup.md 参照）
+#   Variables: TEST_COMMAND（任意。アプリのテスト。空なら警告を出して飛ばす）
+#
+# ブランチ保護がないため、このCIが失敗してもマージは止まらない。赤ならマージしない運用とする。
+name: ci
+
+on:
+  pull_request:
+    # edited：設計書PRの説明文を直したときにも、形式をチェックし直す
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 設計書チェックのスクリプトのテスト（scripts）
+        run: node --test 'scripts/*.test.mjs'
+
+      - name: アプリのテスト（TEST_COMMAND）
+        env:
+          TEST_COMMAND: ${{ vars.TEST_COMMAND }}
+        run: |
+          if [ -z "$TEST_COMMAND" ]; then
+            echo "::warning::リポジトリ変数 TEST_COMMAND が未設定のため、アプリのテストを飛ばしました"
+            exit 0
+          fi
+          bash -c "$TEST_COMMAND"
+
+  design-guard:
+    # 実装PRの中で、設計書やAIへのルールを変えると、レビューの基準やAIへの指示まで変わってしまうため止める。
+    # 人のPR（ai/design-* や人が作ったブランチ）は対象外。
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'ai/impl-')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: 実装PRで人が管理するファイルが変更されていないか確認
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          PROTECTED=(docs/ AGENTS.md CLAUDE.md PROGRESS.md skills/ templates/ .github/)
+          CHANGED="$(git diff --name-only "$(git merge-base "$BASE_SHA" "$HEAD_SHA")" "$HEAD_SHA" -- "${PROTECTED[@]}")"
+          if [ -n "$CHANGED" ]; then
+            echo "::error::実装PRで人が管理するファイル（${PROTECTED[*]}）が変更されています。直す場合は、人がPRで行ってください。"
+            echo "$CHANGED"
+            exit 1
+          fi
+          echo "人が管理するファイルの変更はありません"
+
+  design-doc-check:
+    # 人が承認する前に、設計書の形式の崩れ（必須の見出しがない、テストケースが空など）を見つける（ADR 014・015）。
+    # - PRで追加・変更された機能の設計書（docs/designs/*.md）
+    # - 設計書PR（ai/design-*）の説明文（今回の変更の説明）
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: 設計書と、設計書PRの説明文の形式をチェック
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          mapfile -t FILES < <(git diff --name-only --diff-filter=AM \
+            "$(git merge-base "$BASE_SHA" "$HEAD_SHA")" "$HEAD_SHA" -- 'docs/designs/*.md')
+          OUT=""
+          CODE=0
+          set +e
+          # エラー・警告は標準エラー出力に出るので、まとめて受け取る
+          if [ "${#FILES[@]}" -gt 0 ]; then
+            OUT="$(node scripts/check-design-doc.mjs "${FILES[@]}" 2>&1)"; C=$?; [ "$C" -gt "$CODE" ] && CODE=$C
+          fi
+          if [[ "$HEAD_REF" == ai/design-* ]]; then
+            mkdir -p .ai-context
+            printf '%s\n' "$PR_BODY" > ".ai-context/設計書PRの説明文.md"
+            OUT2="$(node scripts/check-design-doc.mjs --change ".ai-context/設計書PRの説明文.md" 2>&1)"; C=$?; [ "$C" -gt "$CODE" ] && CODE=$C
+            OUT="${OUT:+$OUT$'\n'}$OUT2"
+          fi
+          set -e
+          if [ -z "$OUT" ]; then
+            echo "変更された設計書はありません"
+            exit 0
+          fi
+          echo "$OUT"
+          # 結果をPRの画面に注釈として出す（エラーは赤、警告は黄色）
+          while IFS= read -r LINE; do
+            case "$LINE" in
+              *": エラー: "*) echo "::error file=${LINE%%: エラー: *}::${LINE#*: エラー: }" ;;
+              *": 警告: "*)   echo "::warning file=${LINE%%: 警告: *}::${LINE#*: 警告: }" ;;
+            esac
+          done <<< "$OUT"
+          {
+            echo "## 設計書の形式チェック"
+            echo
+            echo '```'
+            echo "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$CODE"

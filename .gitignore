@@ -13,3 +13,10 @@ tsconfig.tsbuildinfo
 *.log
 
 .vercel
+
+# AI開発パイプライン：ワークフロー実行時に作る一時ファイル
+/.ai-context/
+
+# skills/ から各エージェントの読み込み場所へのリンク（ワークフローが実行時に作る）
+/.claude/skills
+/.agents/skills
